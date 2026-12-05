@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         Auto / Helper Speexx
 // @namespace    https://speexx-auto
-// @version      16.9
+// @version      17.0
 // @updateURL    https://raw.githubusercontent.com/Solavexis/speexx/main/update.txt
 // @downloadURL  https://raw.githubusercontent.com/Solavexis/speexx/main/update.txt
-// @description  Speexx practice helper v16.9 — picture matching now clicks the first slot once, then each picture in order; Farm Time mode (wait for a minimum time per packet, with a visible countdown).
+// @description  Speexx practice helper v17.0 — fixed false "pronunciation" detection that skipped the level test; picture matching clicks the first slot once, then each picture in order; Farm Time mode (wait for a minimum time per packet, with a visible countdown).
 // @match        https://portal.speexx.com/*
 // @grant        none
 // @run-at       document-start
@@ -102,6 +102,7 @@
     lastNetworkFetch: null,
     snaps: {},
     pronSkips: 0,
+    pronReason: "",
     sessionDeadline: null,
     farm: {},
     farmWaiting: null,
@@ -1477,6 +1478,7 @@
     const tag = String(el.tagName || "").toLowerCase();
     const role = String(el.getAttribute && el.getAttribute("role") || "").toLowerCase();
     if (!(role === "combobox" || role === "listbox" || role === "option" || el.getAttribute("aria-haspopup"))) return false;
+    const want = afNormalize(val);
 
     // A real input inside a combobox gets the same robust native setter path.
     const input = tag === "input" || tag === "textarea" ? el : el.querySelector?.("input,textarea");
@@ -4827,18 +4829,41 @@
     return S.skippedPackets.some(id => id && u.indexOf(id) !== -1);
   }
 
+  // Real controls of a normal exercise. If any are visible, it is NOT a pronunciation exercise,
+  // no matter what the cached data says (the exercise ID mapping can be wrong in tests).
+  function hasRealExerciseControls() {
+    const sel = [
+      ".exercise input.answer", ".exercise input[data-answer-id]",
+      ".exercise input[type='text']", ".exercise textarea",
+      ".exercise label.choice-option", ".exercise input.choice",
+      ".exercise .scrambled-block", ".exercise .scrambled-cell",
+      ".exercise .drag-drop", ".exercise [data-drag-drop-id]",
+      ".exercise .gap-container", ".exercise .mark-text"
+    ].join(",");
+    return Array.from(document.querySelectorAll(sel)).some(el => !afIsOwnUI(el) && isVisible(el));
+  }
+
   function isPronunciationNow() {
-    if (window.location.pathname.indexOf("pronunciation-packet") !== -1) return true;
+    S.pronReason = "";
+    if (window.location.pathname.indexOf("pronunciation-packet") !== -1) {
+      S.pronReason = "URL is /pronunciation-packet/"; return true;
+    }
     const domHit = Array.from(document.querySelectorAll(".exercise[class*='pronunciation'],[class*='type-single-item-pronunciation'],[class*='pronunciation-exercise']")).some(el => !afIsOwnUI(el));
-    if (domHit) return true;
+    if (domHit) { S.pronReason = "pronunciation class found in page DOM"; return true; }
     if (!(isExercisePage() || getOrdinalFromPage())) return false;
+
+    // Data-based signals are only trusted when the page shows no normal exercise controls.
+    if (hasRealExerciseControls()) return false;
+
     const eid = getCurrentExerciseId();
     const fe = S.folderExercises.find(f => f.id === eid);
-    if (fe && (fe.pronunciation || /pronunciation/i.test(fe.type || ""))) return true;
-    if (fe && /pronunciation/i.test(S.folderInteractionType || "")) return true;
+    if (fe && fe.pronunciation) { S.pronReason = "folder data: type.pronunciation flag (" + eid + ")"; return true; }
+    if (fe && /pronunciation/i.test(fe.type || "")) { S.pronReason = "folder data: type name '" + fe.type + "' (" + eid + ")"; return true; }
     const ex = eid ? S.exercises.get(eid) : null;
-    if (ex && /pronunciation/i.test(ex.type || "")) return true;
-    if (ex && ex.rawExercise && ex.rawExercise.type && ex.rawExercise.type.pronunciation) return true;
+    if (ex && /pronunciation/i.test(ex.type || "")) { S.pronReason = "exercise data: type name '" + ex.type + "' (" + eid + ")"; return true; }
+    if (ex && ex.rawExercise && ex.rawExercise.type && ex.rawExercise.type.pronunciation === true) {
+      S.pronReason = "exercise raw data: type.pronunciation === true (" + eid + ")"; return true;
+    }
     return false;
   }
 
@@ -4848,7 +4873,7 @@
     try {
       S.pronSkips++;
       setStatus("🎤 Pronunciation → skipping", "#f97316");
-      log("🎤 Pronunciation exercise detected → skipping");
+      log("🎤 Pronunciation detected (" + (S.pronReason || "unknown") + ") → skipping");
       storeSnapshot("PRONUNCIATION");
 
       const sig = () => { const o = getOrdinalFromPage(); return window.location.href + "|" + (o ? o.current : "") + "|" + getCurrentExerciseId(); };
@@ -4910,6 +4935,7 @@
       pageOrdinal: getOrdinalFromPage(),
       detectedStrategy: detectStrategy(eid),
       detectedPronunciation: isPronunciationNow(),
+      pronunciationReason: S.pronReason || "",
       exerciseEntry: ex ? { type: ex.type, typeId: ex.typeId, title: ex.title, result: ex.result, requestURL: ex.requestURL, hasSolutions: !!ex.answerSolutions, solutions: sols } : null,
       folderInteractionType: S.folderInteractionType,
       folderExercises: S.folderExercises,
@@ -5573,7 +5599,7 @@
   }
 
   function init() {
-    console.log("%c[SX] Speexx Level-Test Inspector v16.8 loaded", "color:#60a5fa;font-weight:bold;font-size:13px");
+    console.log("%c[SX] Speexx Helper v17.0 loaded", "color:#60a5fa;font-weight:bold;font-size:13px");
     extractCsrfFromPage();
     loadState();
     createUI();
