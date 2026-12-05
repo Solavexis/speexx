@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         Auto / Helper Speexx
 // @namespace    https://speexx-auto
-// @version      16.7
+// @version      16.8
 // @updateURL    https://raw.githubusercontent.com/Solavexis/speexx/main/update.txt
 // @downloadURL  https://raw.githubusercontent.com/Solavexis/speexx/main/update.txt
-// @description  Speexx practice helper v16.7 — adds Farm Time mode (wait for a minimum time per packet before moving on, with a visible countdown).
+// @description  Speexx practice helper v16.8 — picture matching now clicks the first slot once, then each picture in order; Farm Time mode (wait for a minimum time per packet, with a visible countdown).
 // @match        https://portal.speexx.com/*
 // @grant        none
 // @run-at       document-start
@@ -3461,7 +3461,7 @@
     return recovered.length ? recovered : null;
   }
 
-  // ---- PICTURE_CHOICE: click a word's empty picture slot, then click the matching picture ----
+  // ---- PICTURE_CHOICE: click the first slot once, then click the matching pictures in order ----
   function pictureFileName(src) {
     const raw = String(src || "").split("?")[0].split("#")[0].split("/").pop() || "";
     try { return decodeURIComponent(raw).toLowerCase(); } catch (e) { return raw.toLowerCase(); }
@@ -3485,27 +3485,54 @@
     const img = slotItem.querySelector("img");
     return img ? pictureFileName(img.getAttribute("src") || img.src) : "";
   }
+  // PICTURE_CHOICE: click the first slot that needs a picture ONCE, then just click the matching
+  // pictures one after another. Speexx moves to the next slot by itself, so no other slot is clicked.
   async function fillPictureChoice(solutions, T) {
     const slots = getPictureSlots();
     log("  🔍 Picture match: " + slots.length + " words, " + getPictureTiles().length + " pictures in the bank");
+
+    // plan: which picture goes on which word, in slot order (slots that are already right are skipped)
     let filled = 0;
+    const todo = [];
     for (let i = 0; i < slots.length; i++) {
-      await pauseIfNeeded();
       const sol = pictureSolutionFor(solutions, slots[i].item, i);
-      if (!sol) { log("  ✗ No picture answer for word " + (i + 1)); continue; }
-      const want = pictureFileName(sol.pictureFile);
-      if (pictureSlotFile(slots[i].item) === want) { filled++; continue; }          // already right
-      let tile = getPictureTiles().find(t => t.file === want);
-      if (!tile) { log("  ✗ Picture " + want + " not in the bank for \"" + sol.text + "\""); continue; }
-      afClick(slots[i].slot); await sleep(150);
-      afClick(tile.el); await sleep(CFG.fillDelay);
-      if (pictureSlotFile(slots[i].item) !== want) {            // second try: picture first, then slot
-        tile = getPictureTiles().find(t => t.file === want);
-        if (tile) { afClick(tile.el); await sleep(150); afClick(slots[i].slot); await sleep(CFG.fillDelay); }
+      if (!sol) {
+        // a gap in the plan would shift every later picture into the wrong slot, so stop planning here
+        log("  ✗ No picture answer for word " + (i + 1) + " — not clicking anything after it");
+        break;
       }
-      if (pictureSlotFile(slots[i].item) === want) { filled++; log("  ✓ \"" + sol.text + "\" ← " + want); }
-      else log("  ✗ Could not place " + want + " on \"" + sol.text + "\"");
+      const want = pictureFileName(sol.pictureFile);
+      if (pictureSlotFile(slots[i].item) === want) { filled++; continue; }   // already right
+      todo.push({ i: i, sol: sol, want: want });
     }
+    if (!todo.length) return filled;
+
+    // 1) click the first slot that needs a picture — once
+    afClick(slots[todo[0].i].slot);
+    await sleep(150);
+
+    // 2) click the right picture for each slot in order; no other clicks
+    const usedEls = new Set();
+    for (const step of todo) {
+      await pauseIfNeeded();
+      const tile = getPictureTiles().find(t => t.file === step.want && !usedEls.has(t.el));
+      if (!tile) {
+        log("  ✗ Picture " + step.want + " not in the bank for \"" + step.sol.text + "\" — stopping so later pictures don't land in the wrong slots");
+        break;
+      }
+      usedEls.add(tile.el);
+      afClick(tile.el);
+      filled++;
+      log("  ✓ Clicked picture for \"" + step.sol.text + "\" (" + step.want + ")");
+      await sleep(250);
+    }
+
+    // read-only check, no clicks
+    const okNow = getPictureSlots().filter((x, k) => {
+      const sol = pictureSolutionFor(solutions, x.item, k);
+      return sol && pictureSlotFile(x.item) === pictureFileName(sol.pictureFile);
+    }).length;
+    log("  📋 " + okNow + "/" + slots.length + " words now show the right picture");
     return filled;
   }
 
@@ -5434,7 +5461,7 @@
   }
 
   function init() {
-    console.log("%c[SX] Speexx Level-Test Inspector v16.7 loaded", "color:#60a5fa;font-weight:bold;font-size:13px");
+    console.log("%c[SX] Speexx Level-Test Inspector v16.8 loaded", "color:#60a5fa;font-weight:bold;font-size:13px");
     extractCsrfFromPage();
     loadState();
     createUI();
