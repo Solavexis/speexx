@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         Auto / Helper Speexx
 // @namespace    https://speexx-auto
-// @version      16.8
+// @version      16.9
 // @updateURL    https://raw.githubusercontent.com/Solavexis/speexx/main/update.txt
 // @downloadURL  https://raw.githubusercontent.com/Solavexis/speexx/main/update.txt
-// @description  Speexx practice helper v16.8 — picture matching now clicks the first slot once, then each picture in order; Farm Time mode (wait for a minimum time per packet, with a visible countdown).
+// @description  Speexx practice helper v16.9 — picture matching now clicks the first slot once, then each picture in order; Farm Time mode (wait for a minimum time per packet, with a visible countdown).
 // @match        https://portal.speexx.com/*
 // @grant        none
 // @run-at       document-start
@@ -1727,6 +1727,117 @@
     return Array.from(groupsByName.values());
   }
 
+  // Exact per-question checkbox layout:
+  // .exercise.type-multiple-choice > .exercise-items > .item.choice-item
+  // Each .choice-item is its own question; never flatten these into one pool.
+  function isPerQuestionCheckboxChoice() {
+    const root = document.querySelector(".exercise.exercise-with-image.type-multiple-choice") ||
+                 document.querySelector(".exercise.type-multiple-choice");
+    if (!root) return false;
+    const items = Array.from(root.querySelectorAll(".exercise-items > .item.choice-item, .exercise-items .item.choice-item"));
+    return items.length >= 2 && items.every(item =>
+      item.querySelectorAll("input.choice[type='checkbox'], input[type='checkbox']").length >= 2
+    );
+  }
+
+  async function fillPerQuestionCheckboxChoice(solutions, T) {
+    const root = document.querySelector(".exercise.exercise-with-image.type-multiple-choice") ||
+                 document.querySelector(".exercise.type-multiple-choice");
+    const items = Array.from(root.querySelectorAll(".exercise-items > .item.choice-item, .exercise-items .item.choice-item"));
+    let filled = 0;
+    let matchedQuestions = 0;
+
+    const optionsFor = item => Array.from(item.querySelectorAll(
+      "input.choice[type='checkbox'], input[type='checkbox']"
+    )).map(input => {
+      const label = input.closest("label") ||
+        (input.id ? item.querySelector("label[for='" + String(input.id).replace(/'/g, "\\'") + "']") : null);
+      const wrapper = label || input.closest(".choice-option, [class*='choice-option'], .option, [class*='option']") || input.parentElement;
+      const textNode = wrapper && wrapper.querySelector
+        ? (wrapper.querySelector(".choice-option-label") || wrapper)
+        : wrapper;
+      const text = afNormalize(textNode ? textNode.textContent : "");
+      const ids = Array.from((wrapper || item).querySelectorAll("[data-word-id]"))
+        .map(node => String(node.getAttribute("data-word-id")));
+      return { input, el: wrapper || input, text, ids, correct: !!(wrapper && wrapper.classList && wrapper.classList.contains("should-be-checked")) };
+    }).filter(option => option.text);
+
+    log("  🔍 Per-question checkbox layout: " + items.length + " questions");
+
+    for (let si = 0; si < solutions.length; si++) {
+      const sol = solutions[si];
+      const index = sol && Number.isInteger(Number(sol.index)) ? Number(sol.index) : si;
+      const item = items[index];
+      if (!item) {
+        log("  ✗ No checkbox question group for answer " + (index + 1));
+        continue;
+      }
+      const options = optionsFor(item);
+      if (!options.length) {
+        log("  ✗ No checkbox options found for question " + (index + 1));
+        continue;
+      }
+
+      const targets = [];
+      const add = option => { if (option && !targets.includes(option)) targets.push(option); };
+
+      // Match the API answer text exactly before attempting word-ID matching.
+      for (const answer of splitAlts(sol)) {
+        const exact = options.find(option => option.text === afNormalize(answer));
+        if (exact) add(exact);
+      }
+
+      // If text does not match, accept only a unique strong word-ID overlap.
+      if (!targets.length && Array.isArray(sol && sol.choiceWordIds) && sol.choiceWordIds.length) {
+        const wanted = new Set(sol.choiceWordIds.map(String));
+        const ranked = options.map(option => {
+          const ids = new Set(option.ids);
+          let overlap = 0;
+          ids.forEach(id => { if (wanted.has(id)) overlap++; });
+          const union = wanted.size + ids.size - overlap;
+          return { option, score: union ? overlap / union : 0 };
+        }).sort((a, b) => b.score - a.score);
+        if (ranked.length && ranked[0].score >= 0.6 &&
+            (ranked.length === 1 || ranked[0].score > ranked[1].score)) add(ranked[0].option);
+      }
+
+      // A solution may encode multiple correct choices for one question.
+      if (!targets.length) {
+        const marked = options.filter(option => option.correct);
+        marked.forEach(add);
+      }
+      if (!targets.length) {
+        log("  ✗ No safe answer match for question " + (index + 1) + "; left unchanged");
+        continue;
+      }
+
+      matchedQuestions++;
+      for (const option of options) {
+        const shouldCheck = targets.includes(option);
+        if (option.input.checked !== shouldCheck) {
+          afClick(option.el);
+          await sleep(120);
+          if (option.input.checked !== shouldCheck) {
+            afClick(option.input);
+            await sleep(120);
+          }
+          if (option.input.checked !== shouldCheck) {
+            try { option.input.click(); } catch (e) {}
+            await sleep(120);
+          }
+        }
+        if (shouldCheck && option.input.checked) filled++;
+      }
+      T.last[String(index)] = targets.map(option => option.text);
+      log("  ✓ Question " + (index + 1) + ": " + targets.map(option => option.text).join(", "));
+      await sleep(Math.min(Number(CFG.fillDelay) || 150, 150));
+    }
+
+    S.lastExpected = matchedQuestions;
+    log("  ✓ Matched " + matchedQuestions + "/" + items.length + " checkbox questions");
+    return filled;
+  }
+
   // Multiple-choice (checkbox) exercises: one item holds many checkboxes and
   // SEVERAL of them are correct. Treat the whole list as one pool and tick every
   // option matched by any stored solution (word IDs first, then exact text).
@@ -1845,6 +1956,7 @@
   }
 
   async function fillChoice(solutions, T) {
+    if (isPerQuestionCheckboxChoice()) return await fillPerQuestionCheckboxChoice(solutions, T);
     if (isCheckboxChoice()) return await fillChoiceMulti(solutions, T);
     const { groups, per } = mapChoices(solutions, T);
     log("  🔍 Choice: " + groups.length + " questions");
