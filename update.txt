@@ -4,7 +4,7 @@
 // @version      16.7
 // @updateURL    https://raw.githubusercontent.com/Solavexis/speexx/main/update.txt
 // @downloadURL  https://raw.githubusercontent.com/Solavexis/speexx/main/update.txt
-// @description  Speexx practice helper v16.3 — network diagnostics with opt-in manual-answer practice filling.
+// @description  Speexx practice helper v16.7 — adds Farm Time mode (wait for a minimum time per packet before moving on, with a visible countdown).
 // @match        https://portal.speexx.com/*
 // @grant        none
 // @run-at       document-start
@@ -42,6 +42,8 @@
     videoSettleDelay: 500,
     videoMaxWaitMs: 15000,
     sessionTimeLimitMinutes: 0,
+    farmTimeMode: false,
+    farmTimeMinutes: 10,
     reviewTargetPercent: 0,
     reviewCompletedPackets: false,
     username: "",
@@ -101,6 +103,10 @@
     snaps: {},
     pronSkips: 0,
     sessionDeadline: null,
+    farm: {},
+    farmWaiting: null,
+    farmLastTick: 0,
+    farmSaveTick: 0,
     timeLimitLogged: false,
     reviewCycle: 0,
     reviewStarted: false,
@@ -110,6 +116,7 @@
   try { S.creds = JSON.parse(localStorage.getItem("sx-creds") || "null"); } catch (e) { S.creds = null; }
   try { S.paused = localStorage.getItem("sx-paused") === "1"; } catch (e) {}
   loadExerciseArchive();
+  loadFarm();
 
   const MAX_LOG = 80;
   const STATE_VERSION = 21;   // bump when cached data could be wrong
@@ -3791,6 +3798,90 @@
     return h ? h + "h " + m + "m" : (m ? m + "m " + s2 + "s" : s2 + "s");
   }
 
+  // ============================================================
+  // FARM TIME MODE
+  // Do every exercise at full speed, and only before leaving the LAST exercise of a
+  // packet wait until the chosen minimum time for that packet has been spent.
+  // Time is counted while the script is running (not paused) on a packet page, and it is
+  // saved, so reloading the page does not restart the clock.
+  // ============================================================
+  function loadFarm() { try { S.farm = JSON.parse(localStorage.getItem("sx-farm") || "{}") || {}; } catch (e) { S.farm = {}; } }
+  function saveFarm() {
+    try {
+      const keys = Object.keys(S.farm);
+      if (keys.length > 200) keys.slice(0, keys.length - 200).forEach(k => { delete S.farm[k]; });
+      localStorage.setItem("sx-farm", JSON.stringify(S.farm));
+    } catch (e) {}
+  }
+  function farmTargetMs() { return Math.max(0, Number(CFG.farmTimeMinutes) || 0) * 60000; }
+  function farmPacketId() { return extractPacketId() || S.currentPacketId || null; }
+  function farmSpent(pid) { return Math.max(0, Number(S.farm[pid]) || 0); }
+  function formatClock(ms) {
+    const sec = Math.max(0, Math.ceil(ms / 1000));
+    const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s2 = sec % 60;
+    const mm = (h ? String(m).padStart(2, "0") : String(m)), ss = String(s2).padStart(2, "0");
+    return (h ? h + ":" : "") + mm + ":" + ss;
+  }
+  function farmTick() {
+    const now = Date.now();
+    const dt = S.farmLastTick ? Math.min(now - S.farmLastTick, 5000) : 0;
+    S.farmLastTick = now;
+    if (!S.running || S.paused || !isPacketPage()) return;
+    const pid = farmPacketId(); if (!pid) return;
+    S.farm[pid] = farmSpent(pid) + dt;
+    if (++S.farmSaveTick % 5 === 0) saveFarm();
+  }
+  function isLastExerciseInFolder() {
+    const o = getOrdinalFromPage();
+    if (o && o.total) return o.current >= o.total;
+    const m = window.location.pathname.match(/\/exercise\/(\d+)/);
+    if (m && S.folderExercises.length) return parseInt(m[1], 10) >= S.folderExercises.length;
+    return false;
+  }
+  async function farmWaitIfNeeded(reason) {
+    if (!CFG.farmTimeMode) return;
+    const target = farmTargetMs();
+    const pid = farmPacketId();
+    if (!target || !pid) return;
+    let announced = false, lastLog = 0;
+    try {
+      while (S.running && CFG.farmTimeMode) {
+        const spent = farmSpent(pid), left = target - spent;
+        if (left <= 0) break;
+        if (sessionTimeExpired()) break;
+        if (S.skipRequested) { S.skipRequested = false; log("⏭ Farm wait skipped by you"); break; }
+        S.farmWaiting = { pid: pid, left: left, spent: spent, target: target };
+        if (!announced) {
+          announced = true;
+          log("🕒 Farm time: every exercise is done — waiting " + formatClock(left) + " more (target " + CFG.farmTimeMinutes + " min per packet) before " + (reason || "continuing"));
+        } else if (Date.now() - lastLog >= 30000) {
+          lastLog = Date.now();
+          log("🕒 Farm time: " + formatClock(left) + " left");
+        }
+        if (!lastLog) lastLog = Date.now();
+        setStatus("🕒 Farm time: " + formatClock(left) + " left — waiting on purpose, will continue by itself", "#38bdf8");
+        updateProgressUI();
+        await sleep(1000);
+      }
+      if (announced) { log("🕒 Farm time reached — continuing"); saveFarm(); }
+    } finally {
+      S.farmWaiting = null;
+      updateProgressUI();
+    }
+  }
+  function farmBannerHtml() {
+    if (!CFG.farmTimeMode) return "";
+    const target = farmTargetMs();
+    if (!target) return "";
+    if (S.farmWaiting) {
+      return '<div style="margin-top:6px;padding:6px 8px;border-radius:8px;background:rgba(56,189,248,.12);border:1px solid rgba(56,189,248,.35);font-size:11px;color:#7dd3fc;text-align:center;line-height:1.45">' +
+        '🕒 <b>Farm time wait</b><br>All exercises done — waiting <b>' + esc(formatClock(S.farmWaiting.left)) + '</b> more, then it continues by itself.<br><span style="opacity:.8">Nothing is wrong.</span></div>';
+    }
+    const pid = farmPacketId();
+    if (!pid) return '<div style="margin-top:5px;font-size:10px;color:#7dd3fc;text-align:center">🕒 Farm time mode on (' + esc(String(CFG.farmTimeMinutes)) + ' min per packet)</div>';
+    return '<div style="margin-top:5px;font-size:10px;color:#7dd3fc;text-align:center">🕒 Farm time: ' + esc(formatClock(farmSpent(pid))) + ' / ' + esc(formatClock(target)) + ' (this packet)</div>';
+  }
+
   function findVideoElement() {
     const sels = [
       ".exercise .video-js video.vjs-tech",
@@ -4121,12 +4212,18 @@
       try { forced.disabled = false; forced.removeAttribute("disabled"); } catch (e) {}
       if (await advanceExercise(forced)) return;
     }
+    if (CFG.farmTimeMode && isLastExerciseInFolder()) await farmWaitIfNeeded("leaving this packet");
     log("⚠ No Next after video — returning to packet page");
     const pkt = extractPacketId();
     window.location.href = "https://portal.speexx.com/articles/" + (S.articleId || getArticleId() || "") + (pkt ? "/standard-packet/" + encodeURIComponent(pkt) : "");
   }
   async function advanceExercise(btn) {
     if (!btn) return false;
+    // Farm time mode: only the last exercise of a packet waits for the time target.
+    if (CFG.farmTimeMode && isLastExerciseInFolder()) {
+      await farmWaitIfNeeded("finishing this packet");
+      btn = getNextBtn() || btn;
+    }
     const beforeEid = getCurrentExerciseId();
     afClick(btn);
     S.packetsDone++;
@@ -4569,6 +4666,7 @@
     if (await navigateToReviewExercise("end of packet")) return;
 
     // ---- URL increment fallback ----
+    if (CFG.farmTimeMode && isLastExerciseInFolder()) await farmWaitIfNeeded("moving on");
     const exNum = window.location.pathname.match(/\/exercise\/(\d+)/);
     if (exNum) {
       const nextUrl = window.location.pathname.replace(/\/exercise\/\d+/, "/exercise/" + (parseInt(exNum[1], 10) + 1));
@@ -4622,6 +4720,7 @@
           const nb = getNextBtn() || findExerciseButton(CONTINUE_KW, BAD_KW);
           if (nb) {
             log("➡ Clicking Next (pronunciation skip)");
+            if (CFG.farmTimeMode && isLastExerciseInFolder()) await farmWaitIfNeeded("finishing this packet");
             afClick(nb);
             await sleep(CFG.afterContinueDelay);
             for (let w = 0; w < 6; w++) {
@@ -4795,7 +4894,8 @@
       (nn ? '<div style="margin-top:6px;font-size:10px;color:#93c5fd;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Next: ' + esc(nn) + '</div>' : '') +
       '<div style="margin-top:6px;padding-top:6px;border-top:1px solid rgba(255,255,255,.06);display:flex;justify-content:space-between;font-size:10px;color:#888"><span title="Total filled">📝 ' + S.fillCount + '</span><span title="Exercises advanced">📦 ' + S.packetsDone + '</span><span title="Errors">❌ ' + S.errorsCount + '</span><span title="Elapsed">⏱ ' + elapsed + '</span></div>' +
       (reviewTargetEnabled() ? '<div style="margin-top:5px;font-size:10px;color:#c4b5fd;text-align:center">🎯 Target: ' + Number(CFG.reviewTargetPercent) + '% • below target: ' + getReviewIncompleteExercises().filter(x => getExerciseResult(x.id) != null).length + '</div>' : '') +
-      (S.sessionDeadline ? '<div style="margin-top:5px;font-size:10px;color:#fbbf24;text-align:center">⏳ Session left: ' + esc(formatRemaining(sessionTimeRemaining())) + '</div>' : '');
+      (S.sessionDeadline ? '<div style="margin-top:5px;font-size:10px;color:#fbbf24;text-align:center">⏳ Session left: ' + esc(formatRemaining(sessionTimeRemaining())) + '</div>' : '') +
+      farmBannerHtml();
   }
 
   function renderLog() {
@@ -4907,6 +5007,8 @@
       num("videoMaxWaitMs", "Video max wait (ms)", CFG.videoMaxWaitMs, 'min="1000" step="1000"') +
       '<div style="margin:8px 0;font-size:11px;color:#888;font-weight:600;letter-spacing:.5px;text-transform:uppercase">Session / Farming Timer</div>' +
       num("sessionTimeLimitMinutes", "Run time limit (min, 0=off)", CFG.sessionTimeLimitMinutes, 'min="0" step="1"') +
+      tog("farmTimeMode", "Farm time mode (wait on last exercise)", CFG.farmTimeMode) +
+      num("farmTimeMinutes", "Farm time per packet (min)", CFG.farmTimeMinutes, 'min="0" step="1"') +
       '<div style="margin:8px 0;font-size:11px;color:#888;font-weight:600;letter-spacing:.5px;text-transform:uppercase">Score Target / Review</div>' +
       num("reviewTargetPercent", "Redo below this % (0=off)", CFG.reviewTargetPercent, 'min="0" max="100" step="1"') +
       tog("reviewCompletedPackets", "Review completed packets", CFG.reviewCompletedPackets) +
@@ -4924,8 +5026,8 @@
       const n = (id) => { const v = parseInt(document.getElementById("sx-cfg-" + id).value, 10); return isNaN(v) ? DEFAULT_CFG[id] : v; };
       const t = (id) => document.getElementById("sx-cfg-" + id).value;
       const c = (id) => document.getElementById("sx-cfg-" + id).checked;
-      ["fillDelay", "afterFillDelay", "afterCheckDelay", "afterContinueDelay", "solutionWaitTime", "maxRetriesPerExercise", "videoSettleDelay", "videoMaxWaitMs", "sessionTimeLimitMinutes", "reviewTargetPercent", "networkConcurrency", "maxArchivedExercises", "videoPlaybackRate", "panelOffsetX", "panelOffsetY"].forEach(k => { CFG[k] = n(k); });
-      ["skipVideos", "seekVideosToEnd", "watchVideos", "reviewCompletedPackets", "autoStart", "skipPronunciation", "autoAdvanceOnError", "debug", "hotkeys", "fastNetwork", "saveExerciseArchive", "protectedAssessmentMode"].forEach(k => { CFG[k] = c(k); });
+      ["fillDelay", "afterFillDelay", "afterCheckDelay", "afterContinueDelay", "solutionWaitTime", "maxRetriesPerExercise", "videoSettleDelay", "videoMaxWaitMs", "sessionTimeLimitMinutes", "farmTimeMinutes", "reviewTargetPercent", "networkConcurrency", "maxArchivedExercises", "videoPlaybackRate", "panelOffsetX", "panelOffsetY"].forEach(k => { CFG[k] = n(k); });
+      ["skipVideos", "seekVideosToEnd", "watchVideos", "farmTimeMode", "reviewCompletedPackets", "autoStart", "skipPronunciation", "autoAdvanceOnError", "debug", "hotkeys", "fastNetwork", "saveExerciseArchive", "protectedAssessmentMode"].forEach(k => { CFG[k] = c(k); });
       CFG.engineMode = t("engineMode");
       CFG.panelPosition = t("panelPosition");
       CFG.username = t("username"); CFG.password = t("password");
@@ -4975,7 +5077,7 @@
     if (S.currentExerciseEid) { S.failedExercises.delete(S.currentExerciseEid); saveState(); fetchAnswersFromURL(S.currentExerciseEid); }
     else log("⚠ No current exercise to refetch");
   }
-  function clearFailed() { S.failedExercises.clear(); S.fillAttempts = {}; S.track = {}; S.wrongExercises = {}; S.skippedPackets = []; S.purgedOnce = {}; saveState(); log("🗑 Cleared failed exercise list"); }
+  function clearFailed() { S.failedExercises.clear(); S.fillAttempts = {}; S.track = {}; S.wrongExercises = {}; S.skippedPackets = []; S.purgedOnce = {}; S.farm = {}; saveFarm(); saveState(); log("🗑 Cleared failed exercise list + farm timers"); }
 
   // ============================================================
   // AI ELEMENT INSPECTOR + PAGE / NETWORK INSPECTOR
@@ -5332,11 +5434,12 @@
   }
 
   function init() {
-    console.log("%c[SX] Speexx Level-Test Inspector v16.6 loaded", "color:#60a5fa;font-weight:bold;font-size:13px");
+    console.log("%c[SX] Speexx Level-Test Inspector v16.7 loaded", "color:#60a5fa;font-weight:bold;font-size:13px");
     extractCsrfFromPage();
     loadState();
     createUI();
     setupHotkeys();
+    setInterval(farmTick, 1000);
 
     if (!CFG.autoStart) {
       setStatus("Click to start", "#666");
