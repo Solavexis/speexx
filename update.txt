@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Auto / Helper Speexx
 // @namespace    https://speexx-auto
-// @version      16.6
+// @version      16.7
 // @updateURL    https://raw.githubusercontent.com/Solavexis/speexx/main/update.txt
 // @downloadURL  https://raw.githubusercontent.com/Solavexis/speexx/main/update.txt
 // @description  Speexx practice helper v16.3 — network diagnostics with opt-in manual-answer practice filling.
